@@ -10,6 +10,7 @@ import {
   resumeIdParamsSchema,
 } from './resumes.validator';
 
+
 const router = Router();
 router.use(authenticate);
 
