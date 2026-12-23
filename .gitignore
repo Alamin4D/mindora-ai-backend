@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Uploads & Logs
+uploads/
+logs/
+*.log
+
+# Prisma
+prisma/migrations/*/*.sql.bak
+
+# Coverage
+coverage/
+
+# OS
+.DS_Store
+Thumbs.db
+
+/src/generated/prisma
