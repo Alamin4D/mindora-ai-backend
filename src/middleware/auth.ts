@@ -11,6 +11,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
       throw AppError.unauthorized('Missing or invalid Authorization header');
     }
 
+    
     const token = authHeader.slice(7).trim();
     if (!token) {
       throw AppError.unauthorized('Missing bearer token');
