@@ -1,4 +1,3 @@
-import { PDFParse } from 'pdf-parse';
 import { prisma } from '../../db/prisma';
 import { AppError } from '../../errors/AppError';
 import { sanitizeFilename } from '../../middleware/upload';
@@ -6,11 +5,14 @@ import { aiService } from '../../services/ai/ai.service';
 import { buildPaginationMeta, getPaginationParams } from '../../utils/pagination';
 import { chunkText, cosineSimilarity, estimateTokenCount } from '../../utils/vector';
 
-async function extractTextFromBuffer(file: Express.Multer.File): Promise<string> {
+export async function extractTextFromBuffer(
+  file: Pick<Express.Multer.File, 'mimetype' | 'originalname' | 'buffer'>
+): Promise<string> {
   if (file.mimetype === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf')) {
-    const parser = new PDFParse({ data: file.buffer });
-    const parsed = await parser.getText();
-    await parser.destroy();
+    // Import the core parser directly to skip pdf-parse's index.js self-test when bundled/tested
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const pdfParse = require('pdf-parse/lib/pdf-parse.js') as typeof import('pdf-parse');
+    const parsed = await pdfParse(file.buffer);
     return parsed.text ?? '';
   }
   return file.buffer.toString('utf8');

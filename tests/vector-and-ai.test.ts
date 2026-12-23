@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AppError } from '../src/errors/AppError';
 import { executeValidatedCopilotTool } from '../src/modules/copilot/copilot.tools';
+import { extractTextFromBuffer } from '../src/modules/documents/documents.service';
 import { MockAiProvider } from '../src/services/ai/mock.provider';
 import { chunkText, cosineSimilarity, estimateTokenCount } from '../src/utils/vector';
 
@@ -42,5 +43,34 @@ describe('Vector Utilities, Mock AI Provider & Copilot Tool Validation', () => {
     await expect(
       executeValidatedCopilotTool('user-1', 'update_task_status', { taskId: 'not-a-uuid', status: 'DONE' })
     ).rejects.toThrowError(AppError);
+  });
+
+  it('extracts text from plain text and valid PDF buffers without DOMMatrix or @napi-rs/canvas', async () => {
+    const txt = await extractTextFromBuffer({
+      mimetype: 'text/plain',
+      originalname: 'notes.txt',
+      buffer: Buffer.from('Mindora AI study notes', 'utf8'),
+    });
+    expect(txt).toBe('Mindora AI study notes');
+
+    // Minimal valid 1-page PDF containing "Hello Mindora PDF"
+    const minimalPdf = Buffer.from(
+      '%PDF-1.1\n' +
+        '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n' +
+        '2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n' +
+        '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n' +
+        '4 0 obj<</Length 44>>stream\nBT /F1 12 Tf 10 100 Td (Hello Mindora PDF) Tj ET\nendstream endobj\n' +
+        '5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n' +
+        'xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \n0000000222 00000 n \n0000000315 00000 n \n' +
+        'trailer<</Size 6/Root 1 0 R>>\nstartxref\n383\n%%EOF',
+      'utf8'
+    );
+
+    const pdfText = await extractTextFromBuffer({
+      mimetype: 'application/pdf',
+      originalname: 'sample.pdf',
+      buffer: minimalPdf,
+    });
+    expect(pdfText).toContain('Hello Mindora PDF');
   });
 });
