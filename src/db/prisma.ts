@@ -5,6 +5,19 @@ import { env } from '../config/env';
 
 const pool = new Pool({
   connectionString: env.DATABASE_URL,
+  max: process.env.VERCEL ? 5 : 15,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+});
+
+pool.on('error', (err) => {
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'pg_pool_error',
+      message: err.message,
+    })
+  );
 });
 
 const adapter = new PrismaPg(pool);
@@ -22,6 +35,14 @@ export const prisma =
 
 if (env.NODE_ENV !== 'production') {
   globalForPrisma.prisma = prisma;
+}
+
+export function getPoolStats() {
+  return {
+    totalCount: pool.totalCount,
+    idleCount: pool.idleCount,
+    waitingCount: pool.waitingCount,
+  };
 }
 
 export async function disconnectDatabase(): Promise<void> {

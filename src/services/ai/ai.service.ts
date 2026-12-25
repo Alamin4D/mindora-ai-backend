@@ -21,6 +21,62 @@ function createProvider(): AiProviderInterface {
 
 const providerInstance: AiProviderInterface = createProvider();
 
+const MAX_CONCURRENT_AI = 10;
+const MAX_QUEUED_AI = 30;
+let activeAiCalls = 0;
+const aiWaitQueue: Array<() => void> = [];
+
+async function acquireAiSlot(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new AppError('Request was cancelled.', 499, 'REQUEST_CANCELLED');
+  }
+  if (activeAiCalls < MAX_CONCURRENT_AI) {
+    activeAiCalls += 1;
+    return;
+  }
+  if (aiWaitQueue.length >= MAX_QUEUED_AI) {
+    throw new AppError(
+      'AI service is currently at capacity. Please retry shortly.',
+      503,
+      'AI_OVERLOADED'
+    );
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      const idx = aiWaitQueue.indexOf(grant);
+      if (idx !== -1) aiWaitQueue.splice(idx, 1);
+      reject(new AppError('Request was cancelled.', 499, 'REQUEST_CANCELLED'));
+    };
+
+    const grant = () => {
+      signal?.removeEventListener('abort', onAbort);
+      activeAiCalls += 1;
+      resolve();
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    aiWaitQueue.push(grant);
+  });
+}
+
+function releaseAiSlot(): void {
+  activeAiCalls = Math.max(0, activeAiCalls - 1);
+  const next = aiWaitQueue.shift();
+  if (next) {
+    next();
+  }
+}
+
+export function getAiConcurrencyStats() {
+  return {
+    provider: providerInstance.name,
+    activeCalls: activeAiCalls,
+    queuedCalls: aiWaitQueue.length,
+    maxConcurrent: MAX_CONCURRENT_AI,
+  };
+}
+
 function estimateCostUsd(provider: string, totalTokens: number): number {
   if (provider === 'mock') return 0;
   // Conservative blended estimate ($0.0005 per 1K tokens)
@@ -106,6 +162,7 @@ export const aiService = {
 
   async chat(userId: string, feature: string, request: AiChatRequest): Promise<AiChatResponse> {
     await this.assertQuota(userId);
+    await acquireAiSlot(request.signal);
     const start = Date.now();
 
     try {
@@ -136,11 +193,14 @@ export const aiService = {
         errorMessage: error instanceof Error ? error.message : 'Unknown AI error',
       });
       throw error;
+    } finally {
+      releaseAiSlot();
     }
   },
 
   async *streamChat(userId: string, feature: string, request: AiChatRequest): AsyncIterable<AiStreamChunk> {
     await this.assertQuota(userId);
+    await acquireAiSlot(request.signal);
     const start = Date.now();
     let collectedLength = 0;
 
@@ -181,6 +241,8 @@ export const aiService = {
         errorMessage: error instanceof Error ? error.message : 'Unknown AI stream error',
       });
       throw error;
+    } finally {
+      releaseAiSlot();
     }
   },
 

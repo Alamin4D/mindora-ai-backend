@@ -9,12 +9,15 @@ export function notFoundHandler(req: Request, _res: Response, next: NextFunction
   next(AppError.notFound(`Route ${req.method} ${req.originalUrl} not found`, 'ROUTE_NOT_FOUND'));
 }
 
-export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
+export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction): void {
+  const requestId = req.requestId;
+
   if (err instanceof AppError) {
     res.status(err.statusCode).json({
       success: false,
       code: err.code,
       message: err.message,
+      ...(requestId ? { requestId } : {}),
       error: {
         code: err.code,
         message: err.message,
@@ -104,11 +107,22 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
   }
 
   if (env.NODE_ENV !== 'test') {
-    console.error('Unhandled error:', err);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        requestId: requestId ?? null,
+        method: req.method,
+        path: req.originalUrl.split('?')[0],
+        message: err instanceof Error ? err.message : 'Unhandled error',
+      })
+    );
   }
 
   res.status(500).json({
     success: false,
+    code: 'INTERNAL_ERROR',
+    message: env.NODE_ENV === 'production' ? 'An unexpected error occurred' : (err instanceof Error ? err.message : 'Internal server error'),
+    ...(requestId ? { requestId } : {}),
     error: {
       code: 'INTERNAL_ERROR',
       message: env.NODE_ENV === 'production' ? 'An unexpected error occurred' : (err instanceof Error ? err.message : 'Internal server error'),

@@ -54,11 +54,56 @@ export function mapGeminiError(error: unknown): AppError {
     );
   }
 
-  if (status === 408 || status === 504 || lower.includes('deadline_exceeded') || lower.includes('timed out')) {
-    return new AppError('Gemini request timed out. Please try again.', 504, 'AI_PROVIDER_TIMEOUT');
+  if (status === 408 || status === 504 || lower.includes('deadline_exceeded') || lower.includes('timed out') || lower.includes('aborted')) {
+    return new AppError('Gemini request timed out or was cancelled. Please try again.', 504, 'AI_PROVIDER_TIMEOUT');
   }
 
   return new AppError('Gemini AI provider is temporarily unavailable.', 502, 'AI_PROVIDER_ERROR');
+}
+
+function isTransientGeminiError(error: unknown): boolean {
+  const errObj = error as GeminiLikeError;
+  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  const message = typeof errObj?.message === 'string' ? errObj.message.toLowerCase() : '';
+  return status === 429 || status === 503 || message.includes('unavailable');
+}
+
+async function withGeminiTimeoutAndRetry<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  options: { timeoutMs?: number; signal?: AbortSignal; maxRetries?: number } = {}
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 30000;
+  const maxRetries = options.maxRetries ?? 2;
+  let attempt = 0;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      throw new AppError('Request was cancelled by client.', 499, 'REQUEST_CANCELLED');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Gemini request timed out')), timeoutMs);
+    const onExternalAbort = () => controller.abort(options.signal?.reason);
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      return await fn(controller.signal);
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw new AppError('Request was cancelled by client.', 499, 'REQUEST_CANCELLED');
+      }
+      if (!isTransientGeminiError(error) || attempt >= maxRetries) {
+        throw error;
+      }
+      const jitter = Math.floor(Math.random() * 250);
+      const backoff = Math.min(4000, 400 * Math.pow(2, attempt) + jitter);
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 export class GeminiProvider implements AiProviderInterface {
@@ -95,16 +140,21 @@ export class GeminiProvider implements AiProviderInterface {
       const client = this.getClient();
       const { systemInstruction, contents } = this.formatPrompt(request);
 
-      const response = await client.models.generateContent({
-        model: this.defaultModel,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: request.temperature ?? 0.4,
-          maxOutputTokens: request.maxTokens ?? 2048,
-          ...(request.jsonMode ? { responseMimeType: 'application/json' } : {}),
-        },
-      });
+      const response = await withGeminiTimeoutAndRetry(
+        (abortSignal) =>
+          client.models.generateContent({
+            model: this.defaultModel,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: request.temperature ?? 0.4,
+              maxOutputTokens: request.maxTokens ?? 2048,
+              abortSignal,
+              ...(request.jsonMode ? { responseMimeType: 'application/json' } : {}),
+            },
+          }),
+        { timeoutMs: request.timeoutMs, signal: request.signal }
+      );
 
       const text = response.text ?? '';
       const promptTokens = response.usageMetadata?.promptTokenCount ?? 0;
@@ -127,19 +177,27 @@ export class GeminiProvider implements AiProviderInterface {
       const client = this.getClient();
       const { systemInstruction, contents } = this.formatPrompt(request);
 
-      const stream = await client.models.generateContentStream({
-        model: this.defaultModel,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: request.temperature ?? 0.4,
-          maxOutputTokens: request.maxTokens ?? 2048,
-        },
-      });
+      const stream = await withGeminiTimeoutAndRetry(
+        (abortSignal) =>
+          client.models.generateContentStream({
+            model: this.defaultModel,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: request.temperature ?? 0.4,
+              maxOutputTokens: request.maxTokens ?? 2048,
+              abortSignal,
+            },
+          }),
+        { timeoutMs: request.timeoutMs, signal: request.signal, maxRetries: 1 }
+      );
 
       let finalUsage: AiTokenUsage | undefined;
 
       for await (const chunk of stream) {
+        if (request.signal?.aborted) {
+          break;
+        }
         if (chunk.usageMetadata) {
           const promptTokens = chunk.usageMetadata.promptTokenCount ?? 0;
           const completionTokens = chunk.usageMetadata.candidatesTokenCount ?? 0;

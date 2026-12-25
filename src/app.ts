@@ -1,11 +1,11 @@
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
-import morgan from 'morgan';
 import { corsOptions } from './config/cors';
 import { env } from './config/env';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { generalRateLimiter } from './middleware/rateLimiter';
+import { requestContextMiddleware } from './middleware/requestContext';
 import { analyticsRoutes } from './modules/analytics/analytics.routes';
 import { authRoutes } from './modules/auth/auth.routes';
 import { contentRoutes } from './modules/content/content.routes';
@@ -32,12 +32,10 @@ export function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
+  app.use(requestContextMiddleware);
   app.use(helmet());
   app.use(cors(corsOptions));
-
-  if (env.NODE_ENV !== 'test') {
-    app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
-  }
+  app.options('/{*splat}', cors(corsOptions));
 
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
@@ -79,3 +77,6 @@ export function createApp() {
 
   return app;
 }
+
+const app = createApp();
+export default app;

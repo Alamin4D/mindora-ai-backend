@@ -294,8 +294,10 @@ export const copilotService = {
 
     // 2. Start SSE stream matching frontend apiClient.stream() & StreamChunk
     let clientDisconnected = false;
+    const abortController = new AbortController();
     req.on('close', () => {
       clientDisconnected = true;
+      abortController.abort();
     });
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -314,7 +316,11 @@ export const copilotService = {
 
     let fullText = '';
     try {
-      for await (const chunk of aiService.streamChat(userId, 'copilot_stream', { messages })) {
+      for await (const chunk of aiService.streamChat(userId, 'copilot_stream', {
+        messages,
+        signal: abortController.signal,
+        timeoutMs: 45000,
+      })) {
         if (clientDisconnected) {
           break;
         }

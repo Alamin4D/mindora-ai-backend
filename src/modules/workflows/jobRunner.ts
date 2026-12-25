@@ -9,24 +9,53 @@ interface WorkflowStep {
   config: Record<string, unknown>;
 }
 
+/**
+ * Computes bounded exponential backoff with jitter (in ms) for job retries.
+ */
+export function computeRetryBackoffMs(attempts: number): number {
+  const base = Math.min(60000, 1000 * Math.pow(2, Math.max(0, attempts - 1)));
+  const jitter = Math.floor(Math.random() * 500);
+  return base + jitter;
+}
+
 async function executeJobLogic(
+  jobId: string,
   userId: string,
   jobType: string,
   payload: Record<string, unknown>,
   workflowId?: string | null
 ): Promise<Record<string, unknown>> {
+  const idempotencyTag = `job:${jobId}`;
+
   if (jobType === 'DAILY_DIGEST') {
+    const existingNotif = await prisma.notification.findFirst({
+      where: { userId, link: `/jobs/${jobId}` },
+      select: { id: true },
+    });
+    if (existingNotif) {
+      return { digestGenerated: true, deduplicated: true, notificationId: existingNotif.id };
+    }
+
     const overview = await analyticsService.getOverview(userId, 7);
-    await notificationsService.create(userId, {
+    const notif = await notificationsService.create(userId, {
       type: 'INFO',
       title: 'Weekly Productivity Digest Ready',
       message: `You completed ${overview.tasks.completedInWindow} tasks in the last 7 days (${overview.tasks.completionRatePercent}% overall completion).`,
+      link: `/jobs/${jobId}`,
       metadata: overview,
     });
-    return { digestGenerated: true, overview };
+    return { digestGenerated: true, notificationId: notif.id, overview };
   }
 
   if (jobType === 'REMINDER_NOTIFICATION') {
+    const existingNotif = await prisma.notification.findFirst({
+      where: { userId, link: `/jobs/${jobId}` },
+      select: { id: true },
+    });
+    if (existingNotif) {
+      return { notificationId: existingNotif.id, deduplicated: true };
+    }
+
     const title = typeof payload.title === 'string' ? payload.title : 'Mindora Reminder';
     const message =
       typeof payload.message === 'string' ? payload.message : 'You have scheduled tasks waiting for your review.';
@@ -34,6 +63,7 @@ async function executeJobLogic(
       type: 'REMINDER',
       title,
       message,
+      link: `/jobs/${jobId}`,
     });
     return { notificationId: notification.id };
   }
@@ -47,18 +77,41 @@ async function executeJobLogic(
     const steps = workflow.steps as unknown as WorkflowStep[];
     const stepResults: Array<Record<string, unknown>> = [];
 
-    for (const step of steps) {
+    for (let idx = 0; idx < steps.length; idx++) {
+      const step = steps[idx];
+      const stepKey = `${idempotencyTag}:step:${idx}`;
+
       if (step.type === 'SUMMARIZE_PROGRESS') {
         const overview = await analyticsService.getOverview(userId, 14);
         stepResults.push({ step: step.type, summary: overview.tasks });
       } else if (step.type === 'CREATE_TASK') {
+        const existingTask = await prisma.task.findFirst({
+          where: { userId, tags: { has: stepKey } },
+          select: { id: true },
+        });
+        if (existingTask) {
+          stepResults.push({ step: step.type, taskId: existingTask.id, deduplicated: true });
+          continue;
+        }
         const title =
           typeof step.config.title === 'string' && step.config.title.trim()
             ? step.config.title.trim()
             : `Workflow Task (${workflow.name})`;
-        const task = await tasksService.create(userId, { title, priority: 'MEDIUM' });
+        const task = await tasksService.create(userId, {
+          title,
+          priority: 'MEDIUM',
+          tags: [stepKey],
+        });
         stepResults.push({ step: step.type, taskId: task.id });
       } else if (step.type === 'SEND_NOTIFICATION') {
+        const existingNotif = await prisma.notification.findFirst({
+          where: { userId, link: `/jobs/${jobId}/step/${idx}` },
+          select: { id: true },
+        });
+        if (existingNotif) {
+          stepResults.push({ step: step.type, notificationId: existingNotif.id, deduplicated: true });
+          continue;
+        }
         const msg =
           typeof step.config.message === 'string'
             ? step.config.message
@@ -67,6 +120,7 @@ async function executeJobLogic(
           type: 'SUCCESS',
           title: workflow.name,
           message: msg,
+          link: `/jobs/${jobId}/step/${idx}`,
         });
         stepResults.push({ step: step.type, notificationId: notif.id });
       } else {
@@ -85,7 +139,8 @@ class BackgroundJobRunner {
   private isProcessing = false;
 
   start(intervalMs = 5000): void {
-    if (this.timer) return;
+    // Vercel serverless functions are ephemeral; never run persistent interval polling there.
+    if (process.env.VERCEL || this.timer) return;
     this.timer = setInterval(() => {
       void this.processNextBatch();
     }, intervalMs);
@@ -98,13 +153,11 @@ class BackgroundJobRunner {
     }
   }
 
-  async processJobById(jobId: string): Promise<void> {
+  async processJobById(jobId: string): Promise<boolean> {
     try {
-      const job = await prisma.backgroundJob.findUnique({ where: { id: jobId } });
-      if (!job || job.status !== 'PENDING') return;
-
-      await prisma.backgroundJob.update({
-        where: { id: job.id },
+      // Atomic claim: only one worker can transition PENDING -> RUNNING
+      const claimed = await prisma.backgroundJob.updateMany({
+        where: { id: jobId, status: 'PENDING' },
         data: {
           status: 'RUNNING',
           startedAt: new Date(),
@@ -112,8 +165,16 @@ class BackgroundJobRunner {
         },
       });
 
+      if (claimed.count === 0) {
+        return false;
+      }
+
+      const job = await prisma.backgroundJob.findUnique({ where: { id: jobId } });
+      if (!job) return false;
+
       try {
         const result = await executeJobLogic(
+          job.id,
           job.userId,
           job.jobType,
           (job.payload as Record<string, unknown>) ?? {},
@@ -129,10 +190,10 @@ class BackgroundJobRunner {
             error: null,
           },
         });
+        return true;
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : 'Job execution failed';
-        const updated = await prisma.backgroundJob.findUnique({ where: { id: job.id } });
-        const shouldRetry = updated ? updated.attempts < updated.maxAttempts : false;
+        const shouldRetry = job.attempts < job.maxAttempts;
 
         await prisma.backgroundJob.update({
           where: { id: job.id },
@@ -142,9 +203,11 @@ class BackgroundJobRunner {
             ...(shouldRetry ? {} : { completedAt: new Date() }),
           },
         });
+        return false;
       }
     } catch (error) {
       this.logRunnerError(`processJobById(${jobId})`, error);
+      return false;
     }
   }
 
@@ -155,13 +218,25 @@ class BackgroundJobRunner {
 
     if (code === 'P2021' || code === 'P2022') {
       console.error(
-        `[BackgroundJobRunner] Persistent schema/migration error (${code}) in ${context}: ${message}. Run "npx prisma migrate deploy" to sync the database schema.`
+        JSON.stringify({
+          level: 'error',
+          component: 'BackgroundJobRunner',
+          context,
+          code,
+          message: 'Persistent schema/migration error. Run "npx prisma migrate deploy".',
+        })
       );
       return;
     }
 
     console.warn(
-      `[BackgroundJobRunner] Transient failure in ${context}${code ? ` (${code})` : ''}: ${message}`
+      JSON.stringify({
+        level: 'warn',
+        component: 'BackgroundJobRunner',
+        context,
+        code: code ?? null,
+        message,
+      })
     );
   }
 
@@ -172,14 +247,26 @@ class BackgroundJobRunner {
       const pendingJobs = await prisma.backgroundJob.findMany({
         where: { status: 'PENDING' },
         orderBy: { createdAt: 'asc' },
-        take: limit,
-        select: { id: true },
+        take: limit * 2,
+        select: { id: true, attempts: true, updatedAt: true },
       });
 
+      const now = Date.now();
+      let processed = 0;
+
       for (const job of pendingJobs) {
+        if (processed >= limit) break;
+        if (job.attempts > 0) {
+          const backoffMs = computeRetryBackoffMs(job.attempts);
+          if (now - job.updatedAt.getTime() < backoffMs) {
+            continue;
+          }
+        }
         await this.processJobById(job.id);
+        processed += 1;
       }
-      return pendingJobs.length;
+
+      return processed;
     } catch (error) {
       this.logRunnerError('processNextBatch', error);
       return 0;

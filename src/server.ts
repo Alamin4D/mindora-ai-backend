@@ -23,6 +23,25 @@ if (!process.env.VERCEL) {
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'unhandledRejection',
+        message: reason instanceof Error ? reason.message : 'Unhandled promise rejection',
+      })
+    );
+  });
+  process.on('uncaughtException', (err) => {
+    console.error(
+      JSON.stringify({
+        level: 'fatal',
+        event: 'uncaughtException',
+        message: err.message,
+      })
+    );
+    void shutdown('uncaughtException');
+  });
 }
 
 export default app;

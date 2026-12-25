@@ -26,26 +26,28 @@ router.get(
     const rangeDays = Number(req.query.rangeDays ?? 7) as 7 | 30 | 90;
     const since = new Date(Date.now() - rangeDays * 24 * 60 * 60 * 1000);
 
-    const [tasks, goals, aiLogs] = await Promise.all([
+    const [totalTasks, allDone, completedTasks, goals, aiLogs] = await Promise.all([
+      prisma.task.count({ where: { userId: user.id } }),
+      prisma.task.count({ where: { userId: user.id, status: 'DONE' } }),
       prisma.task.findMany({
-        where: { userId: user.id },
-        select: { status: true, estimatedMinutes: true, completedAt: true, createdAt: true },
+        where: { userId: user.id, status: 'DONE', completedAt: { gte: since } },
+        orderBy: { completedAt: 'desc' },
+        take: 1000,
+        select: { estimatedMinutes: true, completedAt: true },
       }),
       prisma.goal.findMany({
         where: { userId: user.id },
+        take: 200,
         select: { category: true, progress: true },
       }),
       prisma.aiUsageLog.findMany({
         where: { userId: user.id, createdAt: { gte: since }, success: true },
+        orderBy: { createdAt: 'desc' },
+        take: 2000,
         select: { createdAt: true },
       }),
     ]);
 
-    const completedTasks = tasks.filter(
-      (t) => t.status === 'DONE' && t.completedAt && t.completedAt >= since
-    );
-    const totalTasks = tasks.length;
-    const allDone = tasks.filter((t) => t.status === 'DONE').length;
     const completionRate = totalTasks > 0 ? Math.round((allDone / totalTasks) * 100) : 0;
 
     const totalFocusMinutes = completedTasks.reduce((sum, t) => sum + (t.estimatedMinutes ?? 30), 0);

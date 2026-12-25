@@ -8,6 +8,8 @@ export interface AiChatRequest {
   temperature?: number;
   maxTokens?: number;
   jsonMode?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface AiTokenUsage {

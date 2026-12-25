@@ -82,6 +82,8 @@ export const documentsController = {
     const q = String(req.query.q ?? '').trim();
     const chunks = await prisma.documentChunk.findMany({
       where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
       include: { document: { select: { id: true, title: true, createdAt: true } } },
     });
 

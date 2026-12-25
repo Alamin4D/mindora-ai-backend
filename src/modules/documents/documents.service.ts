@@ -157,6 +157,8 @@ export const documentsService = {
           ? { documentId: { in: input.documentIds } }
           : {}),
       },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
       include: {
         document: { select: { id: true, title: true, fileName: true } },
       },
