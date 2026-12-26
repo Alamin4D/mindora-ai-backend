@@ -14,7 +14,6 @@ const allowedOrigins = new Set<string>([...REQUIRED_ORIGINS, ...configuredOrigin
 
 export const corsOptions: CorsOptions = {
   origin: (origin, callback) => {
-    // Allow requests with no origin (e.g., server-to-server, curl, health checks)
     if (!origin) {
       callback(null, true);
       return;
